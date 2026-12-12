@@ -288,11 +288,96 @@ class BackgroundTest(unittest.TestCase):
         s = snap_of(self.w)
         return s.sessions[0], s.counts
 
-    def test_idle_with_a_background_shell_is_busy_waiting_on_it(self):
-        s, counts = self.one("idle", tool("Bash", "Correr los tests", tid="t1", run_in_background=True),
+    def test_a_live_background_shell_is_busy_waiting_on_it(self):
+        s, counts = self.one("shell", tool("Bash", "Correr los tests", tid="t1", run_in_background=True),
                              ack("t1", backgroundTaskId="b1"), turn_end())
         self.assertEqual((s.state, s.waiting_on, s.doing), ("busy", "shell", "Correr los tests"))
         self.assertEqual(counts["busy"], 1)
+
+    def test_idle_means_no_background_shell_lives(self):
+        # 2.1.332: status is `shell` exactly while a background Bash or Monitor
+        # lives. Idle with one unanswered: refused, stopped from the task panel,
+        # or its notification fell outside the tail. Agents are not shells.
+        s, counts = self.one("idle", tool("Bash", "Correr los tests", tid="t1", run_in_background=True),
+                             tool("Monitor", "Vigilar el log", tid="t2"), turn_end())
+        self.assertEqual((s.state, s.waiting_on, s.doing), ("idle", None, ""))
+        self.assertEqual(counts["busy"], 0)
+        s, _ = self.one("idle", tool("Agent", "Revisar", tid="t3", run_in_background="true"), turn_end())
+        self.assertEqual((s.state, s.waiting_on), ("busy", "agent"))
+
+    def shells(self, *trees):
+        """claude(10) with one background shell per tree; a tree is the pids
+        below the shell, each (comm, listens, argv): a chain, deepest last."""
+        kids, pid = [], 100
+        for tree in trees:
+            shell, pid = pid, pid + 1
+            kids.append(shell)
+            chain = [shell]
+            for comm, listens, argv in tree:
+                chain.append(pid)
+                self.w.proc(pid, comm, chain[-2], argv=argv)
+                if listens is not None:
+                    self.w.socket(pid, 9000 + pid, listen=listens)
+                pid += 1
+            self.w.proc(shell, "bash", 10, children=chain[1:2])
+            for parent, child in zip(chain[1:], chain[2:]):
+                (self.w.root / "proc" / str(parent) / "task" / str(parent) / "children").write_text(f"{child} ")
+            pid += 10
+        self.w.proc(10, "claude", children=kids)
+
+    SERVER = (("npm exec wrangl", None, ()), ("workerd", True, ()))
+    JOB = (("python3", False, ()),)
+    LAUNCH = (tool("Bash", "Arrancar el servidor", tid="t1", run_in_background=True),
+              ack("t1", backgroundTaskId="b1"), turn_end())
+
+    def test_a_background_server_is_done_work(self):
+        # 2026-11-30: a `wrangler dev` kept a finished session busy for 30 hours.
+        self.shells(self.SERVER)
+        s, counts = self.one("shell", *self.LAUNCH)
+        self.assertEqual((s.state, s.waiting_on, s.doing), ("shell", None, ""))
+        self.assertEqual((counts["busy"], counts["idle"]), (0, 1))
+
+    def test_a_server_beside_a_job_still_works(self):
+        self.shells(self.SERVER, self.JOB)
+        s, _ = self.one("shell", *self.LAUNCH)
+        self.assertEqual((s.state, s.waiting_on), ("busy", "shell"))
+
+    def test_a_server_does_not_hide_a_monitor(self):
+        self.shells(self.SERVER, (("tail", None, ()),))
+        s, _ = self.one("shell", *self.LAUNCH, tool("Monitor", "Vigilar el log", tid="t2"))
+        self.assertEqual((s.state, s.waiting_on), ("busy", "shell"))
+
+    def test_the_sandboxs_own_bridge_is_not_a_server(self):
+        bridge = ("socat", True, ("socat", "TCP6-LISTEN:1080,ipv6only=0,fork,reuseaddr",
+                                  "UNIX-CONNECT:/tmp/claude-http-0000.sock"))
+        self.shells((("bwrap", None, ()), bridge, ("python3", False, ())))
+        s, _ = self.one("shell", *self.LAUNCH)
+        self.assertEqual((s.state, s.waiting_on), ("busy", "shell"))
+
+    def test_a_socat_that_serves_tcp_is_a_server(self):
+        self.shells((("socat", True, ("socat", "TCP-LISTEN:8080,fork", "TCP:127.0.0.1:80")),))
+        s, _ = self.one("shell", *self.LAUNCH)
+        self.assertEqual((s.state, s.waiting_on), ("shell", None))
+
+    def test_a_server_deep_inside_the_sandbox_is_found(self):
+        # sh → sh → bwrap → bwrap → bash → launcher → launcher → bash → npm → node: 10 levels.
+        wrap = tuple((c, None, ()) for c in ("sh", "bwrap", "bwrap", "bash", "3", "3", "bash", "npm"))
+        self.shells(wrap + (("node", True, ()),))
+        s, _ = self.one("shell", *self.LAUNCH)
+        self.assertEqual((s.state, s.waiting_on), ("shell", None))
+
+    def test_a_client_socket_is_not_a_server(self):
+        self.shells((("curl", False, ()),))
+        s, _ = self.one("shell", *self.LAUNCH)
+        self.assertEqual((s.state, s.waiting_on), ("busy", "shell"))
+
+    def test_only_shells_are_background_commands(self):
+        # An MCP or language server under claude may listen; it is no command of the turn.
+        self.w.proc(10, "claude", children=[100])
+        self.w.proc(100, "node-MainThread", 10)
+        self.w.socket(100, 9100)
+        s, _ = self.one("shell", *self.LAUNCH)
+        self.assertEqual((s.state, s.waiting_on), ("busy", "shell"))
 
     def test_shell_status_with_a_pending_agent_is_busy_waiting_on_the_agent(self):
         s, _ = self.one("shell", tool("Bash", "x", tid="t1", run_in_background=True),

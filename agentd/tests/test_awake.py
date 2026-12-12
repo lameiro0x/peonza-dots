@@ -9,27 +9,29 @@ import tempfile
 import textwrap
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import agentd.__main__ as entry
 from agentd.__main__ import App, main
-from agentd.awake import COMMAND, GRACE_S, LEASE, LOCKER, RETRY_S, STALE_S, Awake, working
+from agentd.awake import COMMAND, COMMANDS_S, GRACE_S, LEASE, LOCKER, RETRY_S, STALE_S, Awake, working
 from agentd.claude import ClaudeHome
 from agentd.hypr import FakeHypr
 from agentd.model import Session, collect
 from agentd.procfs import Proc
 from agentd.publish import Publisher
-from world import NOW, World, ai_title, main_world, note, tool, turn_end
+from world import NOW, World, ack, ai_title, main_world, note, tool, turn_end
 from world import sid as world_sid
 
 AGENTD = Path(__file__).resolve().parents[1]
 WIN = "0x5500000001"
 
 
-def session(state, moved=None, agents_moved=None, waiting_on=None, window=WIN):
+def session(state, moved=None, agents_moved=None, waiting_on=None, window=WIN, commands=None):
     return Session(pid=1, sid="s", kind="interactive", cwd="/r", project="r", title=None, name=None,
                    state=state, waiting_for=None, since=None, source="none", lines=[], subagents=[],
-                   window=window, waiting_on=waiting_on, moved=moved, agents_moved=agents_moved)
+                   window=window, waiting_on=waiting_on, moved=moved, agents_moved=agents_moved,
+                   commands=commands)
 
 
 class WorkingTest(unittest.TestCase):
@@ -59,11 +61,29 @@ class WorkingTest(unittest.TestCase):
             with self.subTest(state=state):
                 self.assertFalse(working(session(state, moved=NOW, agents_moved=NOW), NOW))
 
-    def test_background_shells_and_monitors_do_not_count(self):
-        # A dev server or a tail -f in the background would keep it on for ever.
+    def test_a_turn_that_waits_on_its_own_command_is_working(self):
+        # 2026-12-12: a session ended its turn to wait for a long collection run
+        # in the background; the lock went a minute later and the screen locked.
         for kind in ("shell", "monitor"):
             with self.subTest(kind=kind):
-                self.assertFalse(working(session("busy", moved=NOW, waiting_on=kind), NOW))
+                s = session("busy", moved=NOW - 3 * 3600, waiting_on=kind, commands=NOW - 3 * 3600)
+                self.assertTrue(working(s, NOW))
+        # The launch fell outside the transcript's tail: Claude Code still says shell.
+        self.assertTrue(working(session("shell", commands=NOW - 60), NOW))
+
+    def test_a_command_waited_on_for_longer_than_any_real_job_is_forgotten(self):
+        # A watcher (tsc --watch, docker compose up) never reports back.
+        self.assertTrue(working(session("shell", commands=NOW - COMMANDS_S + 1), NOW))
+        self.assertFalse(working(session("shell", commands=NOW - COMMANDS_S), NOW))
+        self.assertFalse(working(session("shell", commands=NOW + 7200), NOW))
+        self.assertFalse(working(session("shell", commands=NOW, window=None), NOW))
+
+    def test_background_shells_and_monitors_count_only_as_commands(self):
+        # waiting_on is the bar's word; the screen goes by `commands`, which
+        # model.read_sessions leaves None for a server.
+        for kind in ("shell", "monitor"):
+            with self.subTest(kind=kind):
+                self.assertFalse(working(session("busy", moved=NOW - STALE_S, waiting_on=kind), NOW))
 
     def test_a_background_subagent_counts_only_while_it_writes(self):
         self.assertTrue(working(session("busy", moved=NOW - 9999, agents_moved=NOW - 10, waiting_on="agent"), NOW))
@@ -142,17 +162,65 @@ class ActivityTest(unittest.TestCase):
         # Busy only because of a background shell; the agent that just ended wrote 2 s ago.
         self.w.subagent(1, "/r/a", "a1", NOW - 2, finished=True, tool_use="t2")
         self.jsonl("a1", NOW - 2)
-        s = self.one("idle", [tool("Agent", "Revisar", tid="t2", run_in_background="true"),
+        s = self.one("shell", [tool("Agent", "Revisar", tid="t2", run_in_background="true"),
                               tool("Bash", "npm run dev", tid="t1", run_in_background=True), turn_end(),
                               note("t2", "completed", task="a1")], wrote=NOW - 3000, ago=3000)
         self.assertEqual((s.state, s.waiting_on, s.agents_moved), ("busy", "shell", None))
+        self.assertFalse(working(replace(s, commands=None), NOW))
+
+    def below(self, *chain):
+        """claude (103) runs one background command: sh(200) → chain, each
+        (comm, listens, argv), deepest last."""
+        self.w.proc(103, "claude", 102, children=[200], tpgid=103)
+        self.w.proc(200, "sh", 103, children=[201])
+        for i, (comm, listens, argv) in enumerate(chain):
+            pid = 201 + i
+            self.w.proc(pid, comm, pid - 1, children=[pid + 1] if i + 1 < len(chain) else [], argv=argv)
+            if listens is not None:
+                self.w.socket(pid, 7000 + pid, listen=listens)
+        self.w.save()
+
+    BRIDGE = ("socat", True, ("socat", "TCP6-LISTEN:3128,ipv6only=0,fork", "UNIX-CONNECT:/tmp/claude-http-0.sock"))
+    COLLECT = [tool("Bash", "Recoger los programas", tid="t1", run_in_background=True),
+               ack("t1", backgroundTaskId="b1"), turn_end()]
+
+    def test_a_turn_that_waits_on_its_background_job_keeps_the_screen_on(self):
+        # The 2026-12-12 lock: the turn ended at 21:34 with the collector running;
+        # nothing was written until it reported back at 21:52.
+        self.below(("bwrap", None, ()), self.BRIDGE, ("python3", False, ()))
+        s = self.one("shell", self.COLLECT, wrote=NOW - 1800, ago=1800)
+        self.assertEqual((s.state, s.waiting_on, s.commands), ("busy", "shell", NOW - 1800))
+        self.assertTrue(working(s, NOW))
+
+    def test_a_silent_wait_counts_too(self):
+        self.below(("sleep", None, ()))
+        self.assertTrue(working(self.one("shell", self.COLLECT, wrote=NOW - 2400, ago=2400), NOW))
+
+    def test_the_launch_need_not_be_in_the_transcript(self):
+        # Status shell is Claude Code's word that a background Bash or Monitor lives.
+        self.below(("python3", False, ()))
+        s = self.one("shell", [turn_end()], wrote=NOW - 600, ago=600)
+        self.assertEqual((s.state, s.commands), ("shell", NOW - 600))
+        self.assertTrue(working(s, NOW))
+
+    def test_a_background_server_keeps_the_bar_quiet_and_the_screen_free(self):
+        self.below(("npm", None, ()), ("node", True, ()))
+        s = self.one("shell", self.COLLECT, wrote=NOW - 60, ago=60)
+        self.assertEqual((s.state, s.waiting_on, s.commands), ("shell", None, None))
         self.assertFalse(working(s, NOW))
 
-    def test_a_background_shell_keeps_the_bar_busy_but_not_the_screen(self):
-        s = self.one("idle", [tool("Bash", "npm run dev", tid="t1", run_in_background=True), turn_end()],
-                     wrote=NOW - 1)
-        self.assertEqual((s.state, s.waiting_on), ("busy", "shell"))
+    def test_a_command_older_than_the_ceiling_lets_the_screen_go(self):
+        self.below(("tsc", None, ()))
+        s = self.one("shell", self.COLLECT, wrote=NOW - COMMANDS_S - 60, ago=COMMANDS_S + 60)
+        self.assertEqual(s.state, "busy")
         self.assertFalse(working(s, NOW))
+
+    def test_only_status_shell_gives_commands(self):
+        # A turn that runs judges by its writes; idle and waiting have no command alive.
+        self.below(("python3", False, ()))
+        for status in ("busy", "idle", "waiting"):
+            with self.subTest(status=status):
+                self.assertIsNone(self.one(status, self.COLLECT, wrote=NOW - 1).commands)
 
     def test_an_agent_id_that_is_not_a_plain_name_is_never_joined_into_a_path(self):
         self.w.session(103, 1, "/r/a", "busy")

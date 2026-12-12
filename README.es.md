@@ -145,9 +145,10 @@ seguidas, Waybar toma el relevo con la misma paleta.
 
 Mientras una sesión trabaja, `agentd` también impide que la pantalla se bloquee o se apague,
 para que la sigas desde el otro lado de la habitación. Mantiene un único candado de inactividad
-de logind, solo mientras los ficheros de la sesión siguen cambiando. Esperar tu respuesta no
-cuenta. El candado se suelta un minuto después de que el trabajo pare, y vuelven los tiempos de
-siempre.
+de logind, solo mientras los ficheros de la sesión siguen cambiando o mientras espera un comando
+que lanzó en segundo plano. Un servidor no cuenta, porque nunca termina, y ningún comando lo
+sostiene más de cuatro horas. Esperar tu respuesta tampoco cuenta. El candado se suelta un
+minuto después de que el trabajo pare, y vuelven los tiempos de siempre.
 
 ## La shell
 

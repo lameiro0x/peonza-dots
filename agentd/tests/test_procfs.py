@@ -57,6 +57,24 @@ class ProcTest(unittest.TestCase):
     def test_cwd_is_the_link_target(self):
         self.assertEqual(self.p.cwd(1002), "/home/u/Repos/ryce-pc")
 
+    def test_a_listening_socket_is_in_both_answers_and_a_client_only_in_one(self):
+        self.w.proc(5000, "node")
+        self.w.socket(5000, 71, listen=True, fd=3)
+        self.w.socket(5000, 72, listen=False, fd=4)
+        self.assertEqual(self.p.sockets(5000), {"71", "72"})
+        self.assertEqual(self.p.listening(5000), {"71"})
+        self.assertEqual((self.p.sockets(99999), self.p.listening(99999)), (set(), set()))
+
+    @unittest.skipUnless(Path("/proc/self/net/tcp").exists(), "needs Linux /proc")
+    def test_real_proc_sees_this_process_listen(self):
+        import socket
+        p, me = Proc(), os.getpid()
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0))
+            before = p.sockets(me) & p.listening(me)
+            srv.listen()
+            self.assertEqual(len(p.sockets(me) & p.listening(me)) - len(before), 1)
+
     @unittest.skipUnless(Path("/proc/self/stat").exists(), "needs Linux /proc")
     def test_real_proc_start_time_of_this_process(self):
         p = Proc()

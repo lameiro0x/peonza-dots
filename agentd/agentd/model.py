@@ -14,7 +14,7 @@ from typing import NamedTuple
 from .claude import SESSION_ID, SUBAGENT_KEEP_S, SUBAGENT_MAX, ClaudeHome, Subagent, doing, doing_line, project_of
 from .const import ALWAYS_SHOWN, MAX_WS, TAG
 from .hypr import Hypr
-from .procfs import Proc
+from .procfs import SHELLS, Proc
 from .strings import printable
 
 STATES = {"busy", "shell", "idle", "waiting"}
@@ -23,6 +23,12 @@ GHOST_ENTRYPOINTS = {"sdk-cli", "sdk-py", "sdk-ts"}
 # A turn that ended with its own background work still out is not over: the
 # session goes on by itself when the work reports back. Most telling kind first.
 WAITING_ON = ("agent", "shell", "monitor")
+# Claude Code's own task type for both: status `shell` means an ended turn with a
+# background Bash or Monitor alive (2.1.332: idle && some local_bash task not
+# finished), so `idle` means none is.
+LOCAL_BASH = ("shell", "monitor")
+SERVE_DEPTH = 16        # a sandboxed command sits ~8 levels below its shell
+SERVE_LIMIT = 200
 # A background session (kind bg) runs under Claude Code's daemon; the terminal
 # that shows it holds only a `claude attach <job>` client, where <job> is the
 # session file's jobId, the head of its sessionId (measured 2.1.325).
@@ -72,6 +78,8 @@ class Session:
     job: str = ""                    # what `claude attach <job>` names (jobId), bg sessions
     moved: float | None = None       # last sign of life: status change or transcript write
     agents_moved: float | None = None  # newest write of a live subagent's transcript
+    commands: float | None = None    # its turn ended waiting on a command of its own that
+                                     # is not a server (status shell) since then: awake.working
 
 
 @dataclass
@@ -183,6 +191,35 @@ def _number(v: object) -> float | None:
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+def serving(proc: Proc, pid: int) -> bool:
+    """Whether every background shell of this Claude Code process is a server.
+
+    Asked only when the turn has ended with a background shell alive (status
+    `shell`), so each shell child of the process is one of the turn's
+    commands. A server listens on a TCP port somewhere below its shell; a test
+    run, a copy or a wait does not, and they report back when done. A dev
+    server never does: counted as work, it kept a finished session busy for
+    30 hours (2026-11-30). Not a listener of the command's: the sandbox's own
+    socat bridge (TCP-LISTEN → UNIX-CONNECT to Claude Code's proxy). A shell
+    where no listener can be seen counts as work, as before; so does a process
+    with no shell child (nothing to judge).
+    """
+    shells = [c for c in proc.children(pid) if proc.comm(c) in SHELLS]
+    return bool(shells) and all(_listens(proc, s) for s in shells)
+
+
+def _listens(proc: Proc, shell: int) -> bool:
+    for p in proc.descendants(shell, depth=SERVE_DEPTH, limit=SERVE_LIMIT):
+        socks = proc.sockets(p)
+        if not socks:
+            continue
+        if proc.comm(p) == "socat" and any(a.startswith("UNIX-CONNECT:") for a in proc.cmdline(p)):
+            continue
+        if socks & proc.listening(p):
+            return True
+    return False
+
+
 def read_sessions(proc: Proc, home: ClaudeHome, fsroot: str = "/") -> dict[int, Session]:
     out = {}
     for pid, d in home.sessions().items():
@@ -205,6 +242,11 @@ def read_sessions(proc: Proc, home: ClaudeHome, fsroot: str = "/") -> dict[int, 
         # Background work dies with the process: a launch from an earlier run of
         # a resumed session is not pending, nor is an agent whose meta finished.
         pending = tuple(p for p in dig.pending if started is None or p.at is None or p.at >= started)
+        # A shell or Monitor only waits while Claude Code says one lives; and a
+        # turn that left only servers running is over: they never report back.
+        serves = state == "shell" and serving(proc, pid)
+        if state == "idle" or serves:
+            pending = tuple(p for p in pending if p.kind not in LOCAL_BASH)
         subs = home.subagents(sid, cwd, started) if pending or state in ("busy", "waiting", "shell") else []
         done = {s.tool_use for s in subs if not s.live and s.tool_use}
         pending = tuple(p for p in pending if p.id not in done)
@@ -215,6 +257,9 @@ def read_sessions(proc: Proc, home: ClaudeHome, fsroot: str = "/") -> dict[int, 
         source, lines = doing(dig, state)
         upd = d.get("statusUpdatedAt")
         since = upd / 1000 if _number(upd) is not None else None
+        # Waiting on its own command: Claude Code's word (status shell), not the
+        # transcript's, whose launch may lie beyond the tail agentd read.
+        commands = since if status == "shell" and not serves else None
         # Signs of life, for awake.working: read only for a session that claims work.
         moved = agents_moved = None
         if state == "busy":
@@ -235,7 +280,7 @@ def read_sessions(proc: Proc, home: ClaudeHome, fsroot: str = "/") -> dict[int, 
             source=source, lines=lines, subagents=subs,
             doing=doing_line(dig, pending), asked=dig.asked, waiting_on=waiting_on, did=dig.did,
             job=d["jobId"] if isinstance(d.get("jobId"), str) and JOB_ID.match(d["jobId"]) else "",
-            moved=moved, agents_moved=agents_moved,
+            moved=moved, agents_moved=agents_moved, commands=commands,
         )
     home.forget({s.sid for s in out.values()})
     return out

@@ -18,12 +18,19 @@ in `--reset`.
 
 What counts as working (`working`), for a session shown in a terminal window:
   * its own turn runs (status busy) and it wrote in the last STALE_S;
-  * or the turn ended but a background subagent of it is still writing.
+  * or the turn ended but a background subagent of it is still writing;
+  * or the turn ended waiting on a background command of its own (status
+    shell: a Bash or Monitor alive) that is not a server, for at most
+    COMMANDS_S from the moment it began to wait. Such a command writes
+    nothing anywhere agentd looks until it reports back: a collection run, a
+    copy, a `sleep` before a check (2026-12-12: the screen locked under one).
+    A server never reports back, and model.serving tells one by its TCP
+    listener; the ceiling is for what it cannot tell, a watcher or a
+    `docker compose up` whose listener lives in dockerd.
 Never: a session with no window (nothing to look at), one that waits for you (an
-unanswered prompt would keep an unlocked desktop on all night), the `!` shell
-mode, and background shells or Monitors, which cannot be told apart from a dev
-server or a `tail -f` that runs for ever. A live but hung session stops counting
-STALE_S after its last write; a timestamp from the future counts as no write.
+unanswered prompt would keep an unlocked desktop on all night). A live but hung
+session stops counting STALE_S after its last write; a timestamp from the future
+counts as no write.
 """
 
 from __future__ import annotations
@@ -36,6 +43,8 @@ from typing import Callable, Sequence
 from .model import Session
 
 STALE_S = 20 * 60      # a turn that wrote nothing for this long is hung, not working
+COMMANDS_S = 4 * 3600  # a background command waited on for longer is forgotten: real
+                       # jobs ran 20 min to 3 h (sends to the laptop, audits, collections)
 FUTURE_S = 60.0        # clock skew tolerated before a timestamp reads as bogus
 GRACE_S = 60.0         # keep the lock this long after the work stops: no flapping
                        # across a permission prompt, a minute to read the result
@@ -52,12 +61,19 @@ COMMAND = ("systemd-inhibit", "--what=idle", "--mode=block", "--no-ask-password"
 
 def working(s: Session, now: float) -> bool:
     """Whether this session is doing work that should keep the screen on."""
-    if s.state != "busy" or not s.window:
+    if not s.window:
         return False
 
-    def fresh(t: float | None) -> bool:
-        return t is not None and now - STALE_S < t <= now + FUTURE_S
+    def within(t: float | None, span: float) -> bool:
+        return t is not None and now - span < t <= now + FUTURE_S
 
+    def fresh(t: float | None) -> bool:
+        return within(t, STALE_S)
+
+    if within(s.commands, COMMANDS_S):       # status shell: its own command, not a server
+        return True
+    if s.state != "busy":
+        return False
     if s.waiting_on is None:                 # its own turn: Claude Code says busy
         return fresh(s.moved) or fresh(s.agents_moved)
     return fresh(s.agents_moved)             # only a background subagent that writes

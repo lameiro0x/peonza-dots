@@ -10,7 +10,7 @@ from unittest import mock
 from agentd import claude
 from agentd.claude import ClaudeHome, Digest, clean, digest, doing, parse_tail, project_of
 import world
-from world import MARKER, NOW, World, ack, ai_title, away, blob, human, note, queued, secrets, text, tool, turn_end
+from world import MARKER, NOW, World, ack, ai_title, away, blob, human, note, queued, refused, secrets, text, tool, turn_end
 
 
 def lines(*records) -> bytes:
@@ -155,6 +155,17 @@ class BackgroundTest(unittest.TestCase):
     def test_task_stop_ends_it(self):
         self.assertEqual(self.pending(bg("Bash", "t1"), ack("t1", backgroundTaskId="b1"),
                                       tool("TaskStop", None, tid="t2", task_id="b1")), [])
+
+    def test_a_refused_launch_never_started(self):
+        # 2026-11-30: a hook refused a background Bash and the session read busy for a day.
+        self.assertEqual(self.pending(bg("Bash", "t1"), refused("t1"), turn_end()), [])
+        self.assertEqual(self.pending(bg("Agent", "t1"), refused("t1")), [])
+        self.assertEqual(self.pending(bg("Bash", "t1"), refused("t9")), [("t1", "shell")])
+
+    def test_a_refusal_keeps_nothing_but_its_id(self):
+        recs = parse_tail(lines(bg("Bash", "t1"), refused("t1")), partial=False)
+        self.assertNotIn(MARKER, json.dumps(recs))
+        self.assertEqual(recs[-1], {"type": "user", "refused": "t1"})
 
     def test_a_subagents_own_launches_are_not_the_sessions(self):
         self.assertEqual(self.pending(tool("Bash", "x", side=True, tid="t1", run_in_background=True)), [])

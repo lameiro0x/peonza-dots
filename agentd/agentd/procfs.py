@@ -70,6 +70,34 @@ class Proc:
         except (TypeError, ValueError, IndexError):
             return None
 
+    def sockets(self, pid: int) -> set[str]:
+        """Inodes of the sockets the process holds; empty when its descriptors
+        cannot be read (gone, or a sandbox's launcher that denies it)."""
+        try:
+            entries = list(os.scandir(self.root / str(pid) / "fd"))
+        except OSError:
+            return set()
+        out = set()
+        for e in entries:
+            try:
+                link = os.readlink(e.path)
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link.endswith("]"):
+                out.add(link[8:-1])
+        return out
+
+    def listening(self, pid: int) -> set[str]:
+        """Inodes of the TCP sockets in LISTEN as this process sees them: its
+        own /proc/<pid>/net, so a server inside a sandbox's network counts."""
+        out = set()
+        for table in ("tcp", "tcp6"):
+            for row in (self._read(str(pid), "net", table) or "").splitlines()[1:]:
+                cols = row.split()
+                if len(cols) > 9 and cols[3] == "0A":
+                    out.add(cols[9])
+        return out
+
     def cwd(self, pid: int) -> str | None:
         try:
             return os.readlink(self.root / str(pid) / "cwd")

@@ -22,7 +22,10 @@ leaves `parse_tail`:
   * a task notification → its tool-use id, task id and status (never the
     summary or the result). The same reduction applies to the notifications
     queued as an `attachment` (queued_command, commandMode task-notification);
-  * a tool result acknowledging a background launch → the two ids.
+  * a tool result acknowledging a background launch → the two ids;
+  * a tool result that is an error (a hook or the user refused the call) →
+    its tool-use id only: a refused launch never started, so nothing will
+    report back (measured 2.1.332: no launch that ran came back as an error).
 
 `last-prompt`, `queue-operation` and history.jsonl are never read. Every line
 that reaches a consumer goes through `clean`, which redacts credentials first.
@@ -54,7 +57,7 @@ SUBAGENT_MAX = 8
 PENDING_MAX = 32        # launches whose notification never came: the oldest go
 _KEEP = {"ai-title", "assistant", "system"}
 _NEEDLES = (b'"ai-title"', b'"assistant"', b'"system"', b'"human"', b'task-notification',
-            b'"backgroundTaskId"', b'"async_launched"', b'"taskId"')
+            b'"backgroundTaskId"', b'"async_launched"', b'"taskId"', b'"is_error"')
 # What a background launch waits on, by tool. Agent sends run_in_background as
 # the string "true" (measured 2.1.325); Monitor always runs in the background.
 _BACKGROUND = {"Bash": "shell", "Agent": "agent", "Task": "agent", "Monitor": "monitor"}
@@ -166,12 +169,19 @@ def _user(rec: dict) -> dict | None:
         return {"type": "user", "asked": line} if line else None
     if origin.get("kind") == "task-notification" and isinstance(content, str):
         return _note(content)
+    if not isinstance(content, list):
+        return None
+    results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"]
+    ids = [b.get("tool_use_id") for b in results]
+    if len(ids) != 1 or not isinstance(ids[0], str):
+        return None
+    if results[0].get("is_error") is True:
+        return {"type": "user", "refused": ids[0]}
     result = rec.get("toolUseResult")
-    if isinstance(result, dict) and isinstance(content, list):
+    if isinstance(result, dict):
         task = result.get("backgroundTaskId") or result.get("taskId") or (
             result.get("agentId") if result.get("isAsync") else None)
-        ids = [b.get("tool_use_id") for b in content if isinstance(b, dict) and b.get("type") == "tool_result"]
-        if isinstance(task, str) and task and len(ids) == 1 and isinstance(ids[0], str):
+        if isinstance(task, str) and task:
             return {"type": "user", "ack": {"tool-use-id": ids[0], "task-id": task}}
     return None
 
@@ -314,7 +324,8 @@ class Fold:
 
     Pending: background launches (run_in_background, Monitor) until the task
     notification that carries their status, or a TaskStop, matched by tool-use
-    id or by the task id their launch acknowledged. They outlive the turn: the
+    id or by the task id their launch acknowledged, or until their tool result
+    comes back as an error (refused: it never ran). They outlive the turn: the
     session goes on by itself when they report back.
     """
     __slots__ = ("title", "away", "ahora", "tool", "open_hecho", "hecho", "did", "asked", "pending", "tasks")
@@ -377,6 +388,8 @@ class Fold:
                     self.asked = r["asked"]
                 elif r.get("note"):
                     self._settle(r["note"]["tool-use-id"], r["note"]["task-id"])
+                elif r.get("refused"):
+                    self._settle(r["refused"], "")
                 elif r.get("ack") and r["ack"]["tool-use-id"] in self.pending:
                     self.tasks[r["ack"]["task-id"]] = r["ack"]["tool-use-id"]
         return self

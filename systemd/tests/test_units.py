@@ -146,10 +146,18 @@ class UnitsTest(unittest.TestCase):
         self.assertEqual(values(u, "Service", "ExecStart"), ["/usr/bin/python3 -m agentd"])
         pre = values(u, "Service", "ExecStartPre")
         self.assertEqual(pre, ["-/usr/bin/python3 -m agentd --once --wait 45"])
-        self.assertEqual(values(u, "Service", "ReadWritePaths"), ["%t"])
         self.assertEqual(values(u, "Service", "RestrictAddressFamilies"), ["AF_UNIX"])
+        self.assertEqual(values(u, "Service", "NoNewPrivileges"), ["yes"])
         self.assertEqual(values(u, "Service", "MemoryMax"), ["64M"])
-        self.assertEqual(values(u, "Service", "ProtectSystem"), ["strict"])
+        # Each of these puts a user unit in a user namespace of its own, where
+        # /proc/<pid>/cwd and fd/N of the user's processes read EACCES: terminal
+        # labels and the dev-server check go blind (2026-11-30).
+        for key in ("PrivateTmp", "PrivateUsers", "PrivateDevices", "ProtectSystem", "ProtectHome",
+                    "ProtectControlGroups", "ProtectKernelTunables", "ProtectKernelModules",
+                    "ProtectKernelLogs", "ProtectClock", "ProtectHostname", "ProtectProc",
+                    "ReadOnlyPaths", "ReadWritePaths", "InaccessiblePaths", "TemporaryFileSystem"):
+            with self.subTest(key=key):
+                self.assertEqual(values(u, "Service", key), [], f"{key} blinds agentd to /proc")
         self.assertEqual(values(u, "Service", "Restart"), ["always"])
         self.assertEqual(values(u, "Unit", "PartOf"), [])
         # A dead agentd must not leave rings, tags or a lock line behind.

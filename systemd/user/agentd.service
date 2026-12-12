@@ -36,16 +36,15 @@ RestartSec=2
 # $XDG_RUNTIME_DIR. While a Claude session works, a child `systemd-inhibit` asks
 # logind (system bus, AF_UNIX) for an idle lock; polkit allows that to anyone and
 # the lock dies with this cgroup. Nothing here needs more than that.
+#
+# No mount sandbox (PrivateTmp, ProtectSystem, ProtectHome, ProtectControlGroups,
+# ProtectKernel*): in a user unit systemd builds it inside a user namespace of
+# its own, and from there the kernel refuses every /proc/<pid>/cwd and fd/N link
+# of the user's other processes (EACCES, measured 2026-11-30 on 7.2.14 and
+# systemd's user manager). With it a plain terminal's workspace read «shell»
+# instead of its folder since the install, and a background dev server could not
+# be told from a test run. What is left is seccomp and cgroups, which need none.
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=read-only
-# ProtectSystem=strict makes everything read-only, $XDG_RUNTIME_DIR included,
-# and that is the one place this service writes.
-ReadWritePaths=%t
-ProtectControlGroups=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
 RestrictAddressFamilies=AF_UNIX
 RestrictNamespaces=yes
 LockPersonality=yes

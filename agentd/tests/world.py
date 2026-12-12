@@ -107,6 +107,17 @@ def ack(tool_use: str, **result) -> dict:
     return r
 
 
+def refused(tool_use: str) -> dict:
+    """The tool_result of a launch that never started: a hook or the user said no.
+    Measured on 2.1.332: is_error true, toolUseResult a string, no task id."""
+    r = _base("user")
+    r["message"] = {"role": "user", "content": [
+        {"type": "tool_result", "content": f"PreToolUse:Bash hook error: {MARKER}", "is_error": True,
+         "tool_use_id": tool_use}]}
+    r["toolUseResult"] = f"Error: {MARKER}"
+    return r
+
+
 def turn_end() -> dict:
     r = _base("system")
     r.update(subtype="turn_duration", durationMs=104000, messageCount=12,
@@ -168,6 +179,23 @@ class World:
         if cwd:
             os.symlink(cwd, d / "cwd")
         return pid
+
+    def socket(self, pid: int, inode: int, listen: bool = True, fd: int = 3) -> None:
+        """A TCP socket the process holds (/proc/<pid>/fd/<fd> → socket:[inode]),
+        listed in the process's own net table: LISTEN (0A) for a server,
+        ESTABLISHED (01) for a client."""
+        d = self.root / "proc" / str(pid)
+        (d / "fd").mkdir(exist_ok=True)
+        os.symlink(f"socket:[{inode}]", d / "fd" / str(fd))
+        (d / "net").mkdir(exist_ok=True)
+        table = d / "net" / "tcp6"
+        rows = table.read_text() if table.exists() else (
+            "  sl  local_address                         remote_address                        "
+            "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")
+        rows += (f"   0: 00000000000000000000000000000000:225F 00000000000000000000000000000000:0000 "
+                 f"{'0A' if listen else '01'} 00000000:00000000 00:00000000 00000000  1000        0 "
+                 f"{inode} 1 0000000000000000 100 0 0 10 0\n")
+        table.write_text(rows)
 
     def terminal(self, base: int, cwd: str, fg: str | None = None, bg: str | None = None,
                  cls: str = "kitty") -> int:
